@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Workday Autofill</title>
+<style>
+  :root{--ink:#1d2433;--muted:#5d667a;--line:#d9dde6;--bg:#f7f8fb;--card:#fff;--accent:#2b3a67;--ok:#1f7a4d;--bad:#a43a3a}
+  @media (prefers-color-scheme:dark){:root{--ink:#e8ebf3;--muted:#9aa3b8;--line:#33394a;--bg:#161a26;--card:#1e2333;--accent:#8fa6ff;--ok:#5cc491;--bad:#e58a8a}}
+  *{box-sizing:border-box}
+  body{margin:0;width:420px;font:13px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;color:var(--ink);background:var(--bg)}
+  header{padding:12px 14px 0;display:flex;align-items:center;justify-content:space-between}
+  h1{font-size:15px;margin:0;font-weight:650}
+  nav{display:flex;gap:2px;padding:10px 14px 0;border-bottom:1px solid var(--line)}
+  nav button{background:none;border:0;padding:7px 10px;color:var(--muted);font:inherit;cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
+  nav button[aria-selected=true]{color:var(--ink);border-color:var(--accent);font-weight:600}
+  main{padding:12px 14px;max-height:380px;overflow:auto}
+  section{display:none} section.on{display:block}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .full{grid-column:1/-1}
+  label{display:block;font-size:12px;color:var(--muted)}
+  input,textarea{width:100%;margin-top:2px;padding:6px 8px;font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:6px}
+  textarea{resize:vertical;min-height:54px}
+  input:focus,textarea:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+  .item{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:10px}
+  .item .row{display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;font-weight:600}
+  .link{background:none;border:0;color:var(--accent);cursor:pointer;font:inherit;padding:0}
+  .link.del{color:var(--bad)}
+  .chk{display:flex;gap:6px;align-items:center;color:var(--ink)} .chk input{width:auto;margin:0}
+  .hint{color:var(--muted);margin:0 0 10px}
+  footer{border-top:1px solid var(--line);padding:10px 14px;background:var(--card)}
+  .fill{width:100%;padding:10px;border:0;border-radius:8px;background:var(--accent);color:#fff;font:600 14px inherit;cursor:pointer}
+  @media (prefers-color-scheme:dark){.fill{color:#0f1424}}
+  .fill:disabled{opacity:.6}
+  #status{margin:8px 0 0;min-height:16px;font-size:12px;color:var(--muted)}
+  #status.ok{color:var(--ok)} #status.err{color:var(--bad)}
+  fieldset.ai{border:1px solid var(--line);border-radius:8px;margin:10px 0 0;padding:8px 10px}
+  fieldset.ai legend{padding:0 4px;font-weight:600}
+  .tools{display:flex;gap:14px;margin-top:6px}
+</style>
+</head>
+<body>
+<header><h1>Workday Autofill</h1><span id="saved" class="hint" style="margin:0">Saved</span></header>
+<nav role="tablist">
+  <button role="tab" data-tab="basics" aria-selected="true">Basics</button>
+  <button role="tab" data-tab="experience" aria-selected="false">Experience</button>
+  <button role="tab" data-tab="education" aria-selected="false">Education</button>
+  <button role="tab" data-tab="custom" aria-selected="false">Questions</button>
+  <button role="tab" data-tab="resume" aria-selected="false">Resume</button>
+</nav>
+<main>
+  <section id="basics" class="on">
+    <div class="grid">
+      <label>First name<input data-k="firstName"></label>
+      <label>Last name<input data-k="lastName"></label>
+      <label>Middle name<input data-k="middleName"></label>
+      <label>Email<input data-k="email" type="email"></label>
+      <label>Phone<input data-k="phone" type="tel"></label>
+      <label>Phone type<input data-k="phoneType" placeholder="Mobile"></label>
+      <label class="full">Phone country code<input data-k="phoneCode" placeholder="India (+91)"></label>
+      <label>Country<input data-k="country" placeholder="India"></label>
+      <label>State / region<input data-k="state" placeholder="Uttar Pradesh"></label>
+      <label class="full">Address line 1<input data-k="addressLine1"></label>
+      <label class="full">Address line 2<input data-k="addressLine2"></label>
+      <label>City<input data-k="city"></label>
+      <label>Postal code<input data-k="postalCode"></label>
+      <label>LinkedIn<input data-k="linkedin" type="url"></label>
+      <label>GitHub<input data-k="github" type="url"></label>
+      <label class="full">Portfolio / website<input data-k="portfolio" type="url"></label>
+      <label class="full">How did you hear about us?<input data-k="howHeard" placeholder="LinkedIn"></label>
+      <label class="full">Skills (comma separated)<textarea data-k="skills" placeholder="Python, SQL, React"></textarea></label>
+    </div>
+  </section>
+  <section id="experience"><p class="hint">Entries fill top to bottom. The extension clicks Add for you if more are needed.</p><div id="expList"></div><button class="link" id="addExp">+ Add job</button></section>
+  <section id="education"><p class="hint">Use the degree and school names as Workday lists them.</p><div id="eduList"></div><button class="link" id="addEdu">+ Add education</button></section>
+  <section id="custom"><p class="hint">If a question on the form contains your text, it gets your answer. Use Yes/No for radio buttons and dropdowns.</p><div id="cusList"></div><button class="link" id="addCus">+ Add question</button></section>
+  <section id="resume">
+    <p class="hint">Upload your resume (PDF, DOCX or TXT). Your details are read from it automatically, and the file is saved for the upload box on application forms.</p>
+    <input type="file" id="resumeFile" accept=".pdf,.docx,.txt">
+    <label class="chk" style="margin-top:8px"><input type="checkbox" id="overwrite"> Replace details I already entered</label>
+    <p id="resumeName" class="hint" style="margin-top:8px"></p>
+    <div style="display:flex;gap:14px;flex-wrap:wrap">
+      <button class="link" id="reparse">Re-read offline</button>
+      <button class="link" id="openTab">Open in a tab</button>
+      <button class="link del" id="resumeClear">Remove resume</button>
+    </div>
+    <p class="hint" style="margin-top:6px">If the upload closes this popup, use Open in a tab and upload there.</p>
+    <fieldset class="ai">
+      <legend>Read with Gemini (optional)</legend>
+      <label>Gemini API key<input id="geminiKey" type="password" autocomplete="off" placeholder="Paste your key from aistudio.google.com"></label>
+      <label style="margin-top:6px">Model<input id="geminiModel" placeholder="gemini-3.5-flash-lite"></label>
+      <p class="hint" style="margin:6px 0">With a key saved, uploads are read by Gemini and your resume is sent to Google. The key stays in this browser. If it fails, the offline reader is used.</p>
+      <button class="link" id="reparseAI">Re-read saved resume with Gemini</button>
+    </fieldset>
+    <details style="margin-top:8px"><summary>Details read wrongly? Paste your resume text</summary>
+      <textarea id="pasteText" rows="6" placeholder="Copy all text from your resume and paste it here"></textarea>
+      <button class="link" id="parsePaste" style="margin-top:6px">Fill details from this text</button>
+    </details>
+  </section>
+</main>
+<footer>
+  <button class="fill" id="fill">Fill this page</button>
+  <p id="status" role="status"></p>
+  <div class="tools"><button class="link" id="export">Export profile</button><button class="link" id="import">Import profile</button><input type="file" id="importFile" accept=".json" hidden></div>
+</footer>
+<script src="parser.js"></script>
+<script src="extract.js"></script>
+<script src="ai.js"></script>
+<script src="popup.js"></script>
+</body>
+</html>
