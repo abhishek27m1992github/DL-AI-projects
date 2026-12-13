@@ -155,29 +155,47 @@ function applyParsed(parsed, via = '', note = '') {
   if (parsed.experience.length) parts.push(`${parsed.experience.length} job(s)`);
   if (parsed.education.length) parts.push(`${parsed.education.length} education entr${parsed.education.length > 1 ? 'ies' : 'y'}`);
   if (parsed.skills) parts.push('skills');
-  if (!parts.length) { setStatus('Could not find details in that text. Try pasting your resume text instead.', 'err'); return; }
+  if (!parts.length) { setStatus(`${note}Could not find details in that text. Try pasting your resume text instead.`, 'err'); return; }
   showTab('basics');
   setStatus(`${note}Read ${via ? 'with ' + via : 'from resume'}: ${parts.join(', ')}. Check each tab, add anything missing, then click Fill this page.`, 'ok');
 }
 
 async function importFromBuffer(name, buf, mode = 'auto') {
-  const { geminiKey, geminiModel } = await chrome.storage.local.get(['geminiKey', 'geminiModel']);
-  if (mode === 'ai' && !geminiKey) return setStatus('Paste your Gemini API key first.', 'err');
-  const useAI = mode === 'ai' || (mode === 'auto' && geminiKey);
+  const geminiKey = $('geminiKey').value.trim();
+  const geminiModel = $('geminiModel').value.trim();
+  await chrome.storage.local.set({ geminiKey, geminiModel });
+  const useAI = mode === 'ai' || (mode === 'auto' && $('useGeminiOnUpload').checked);
+  const stream = $('geminiStream');
   let note = '';
   if (useAI) {
-    setStatus('Reading resume with Gemini…');
-    try {
-      const isPdf = name.toLowerCase().endsWith('.pdf') && buf.byteLength < 10 * 1024 * 1024;
-      const input = isPdf ? { pdf: buf } : { text: await ResumeExtract.extractText(name, buf, loadPdfjs) };
-      const parsed = await GeminiParser.parse({ key: geminiKey, model: (geminiModel || '').trim() || GeminiParser.DEFAULT_MODEL, ...input });
-      return applyParsed(parsed, 'Gemini');
-    } catch (e) { note = `Gemini failed (${e.message}). Used the offline reader. `; }
+    if (!geminiKey) {
+      if (mode === 'ai') return setStatus('Enter your Gemini API key on the Resume tab first.', 'err');
+      note = 'Gemini key missing. Used the offline reader. ';
+    } else {
+      setStatus('Reading resume with Gemini…');
+      stream.textContent = '';
+      stream.hidden = false;
+      try {
+        const isPdf = name.toLowerCase().endsWith('.pdf') && buf.byteLength < 10 * 1024 * 1024;
+        const input = isPdf ? { pdf: buf } : { text: await ResumeExtract.extractText(name, buf, loadPdfjs) };
+        const parsed = await GeminiParser.parse({
+          key: geminiKey,
+          model: geminiModel || GeminiParser.DEFAULT_MODEL,
+          ...input,
+          onChunk: (chunk) => { stream.textContent += chunk; stream.scrollTop = stream.scrollHeight; },
+          onRetry: (error) => { stream.textContent = `Schema validation failed; retrying once:\n${error}\n\n`; },
+        });
+        return applyParsed(parsed, 'Gemini');
+      } catch (e) { note = `Gemini failed (${e.message}). Used the offline reader. `; }
+    }
+  } else {
+    stream.textContent = '';
+    stream.hidden = true;
   }
   setStatus('Reading resume…');
   try {
     const text = await ResumeExtract.extractText(name, buf, loadPdfjs);
-    if (text.trim().length < 40) throw new Error('No readable text found (it may be a scanned image). Add a Gemini key or paste your resume text.');
+    if (text.trim().length < 40) throw new Error('No readable text found (it may be a scanned image). Start the Python service and use Gemini, or paste your resume text.');
     applyParsed(ResumeParser.parseResume(text), '', note);
   } catch (e) { setStatus(note + (e.message || 'Could not read the resume.'), 'err'); }
 }
@@ -203,11 +221,16 @@ async function reparseSaved(mode = 'offline') {
 }
 
 async function init() {
-  const stored = await chrome.storage.local.get(['profile', 'resume']);
+  const stored = await chrome.storage.local.get([
+    'profile', 'resume', 'useGeminiOnUpload', 'geminiKey', 'geminiModel',
+  ]);
   profile = { ...structuredClone(DEFAULTS), ...(stored.profile || {}) };
   bindBasics();
   Object.keys(LISTS).forEach(renderList);
   if (stored.resume) $('resumeName').textContent = `Saved: ${stored.resume.name}`;
+  $('useGeminiOnUpload').checked = !!stored.useGeminiOnUpload;
+  $('geminiKey').value = stored.geminiKey || '';
+  $('geminiModel').value = stored.geminiModel || '';
 
   document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
     document.querySelectorAll('nav button').forEach((x) => x.setAttribute('aria-selected', x === b));
@@ -219,11 +242,9 @@ async function init() {
   $('addCus').onclick = () => { profile.custom.push({ q: '', a: '' }); save(); renderList('custom'); };
 
   $('resumeFile').onchange = (e) => { const f = e.target.files[0]; if (f) handleResumeFile(f); e.target.value = ''; };
-  const saved = await chrome.storage.local.get(['geminiKey', 'geminiModel']);
-  $('geminiKey').value = saved.geminiKey || '';
-  $('geminiModel').value = saved.geminiModel || '';
   $('geminiKey').oninput = (e) => chrome.storage.local.set({ geminiKey: e.target.value.trim() });
   $('geminiModel').oninput = (e) => chrome.storage.local.set({ geminiModel: e.target.value.trim() });
+  $('useGeminiOnUpload').onchange = (e) => chrome.storage.local.set({ useGeminiOnUpload: e.target.checked });
   $('reparse').onclick = () => reparseSaved('offline');
   $('reparseAI').onclick = () => reparseSaved('ai');
   $('parsePaste').onclick = () => { const t = $('pasteText').value; if (t.trim().length < 40) return setStatus('Paste your full resume text first.', 'err'); applyParsed(ResumeParser.parseResume(t)); };

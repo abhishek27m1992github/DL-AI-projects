@@ -9,7 +9,7 @@ It never clicks Next or Submit. You review every page yourself.
 - **Saved profile:** name, contact details, address, links, skills, work experience, education, and your answers to common application questions.
 - **Resume import:** upload a PDF, DOCX or TXT resume and the extension fills your profile from it.
   - **Offline reader** (default): runs fully in your browser. Nothing is sent anywhere.
-  - **Gemini reader** (optional): add a Gemini API key and the resume is read by Google's Gemini API. This handles tricky layouts and scanned PDFs better.
+  - **Gemini reader** (optional): enter your API key on the Resume tab. The local Python service sends the resume to Gemini Flash, streams the result, and validates it against a strict schema. Invalid JSON is retried once with the validation error.
 - **Resume upload:** the saved resume file is placed into the upload box on the form.
 - **Fill on any Workday page:** a **Fill this page** button in the popup and a floating **Autofill** button on the page.
 - **Custom answers:** a question containing your keyword gets your answer, for example "authorized to work" gets "Yes". Works with text boxes, dropdowns, radio buttons and checkboxes.
@@ -25,7 +25,7 @@ To update after pulling changes, click the reload icon on the extension card. Yo
 
 ## Usage
 
-1. Click the extension icon and open the **Resume** tab.
+1. Click the extension icon. The **Resume** tab opens first.
 2. Upload your resume. Your details fill the Basics, Experience and Education tabs.
 3. Check each tab, add anything missing (city, state and postal code are not always on a resume), and edit mistakes.
 4. Open a Workday application page and click **Fill this page**.
@@ -33,16 +33,24 @@ To update after pulling changes, click the reload icon on the extension card. Yo
 
 ### Using Gemini (optional)
 
-1. Create an API key at [aistudio.google.com](https://aistudio.google.com).
-2. Paste it into **Gemini API key** on the Resume tab.
-3. Upload your resume again, or click **Re-read saved resume with Gemini**.
+1. Install Python 3.10 or newer.
+2. In the `workday-autofill` folder, create and activate a virtual environment, then install the service dependencies:
 
-The model name box defaults to `gemini-3.5-flash-lite`. Google retires models often, so if you see "model not found", replace it with a current model name from the Gemini API docs. If Gemini fails for any reason, the offline reader is used instead.
+   ```sh
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install -r requirements.txt
+   ```
+
+3. Start the local service with `python server.py`.
+4. Reload the extension in `chrome://extensions`. On the Resume tab, enter your API key from [Google AI Studio](https://aistudio.google.com), select **Use Gemini automatically when uploading**, or click **Re-read saved resume with Gemini**.
+
+The model field defaults to `gemini-3.8-flash`. The key is saved in Chrome's local extension storage and sent to the Python service only for a Gemini request; the service binds to localhost and does not persist the key. The extension streams the generated JSON in the Resume tab. If Gemini or the local service fails, the offline reader is used instead.
 
 ## Privacy
 
-- Your profile, resume and API key are stored in Chrome's extension storage on your computer. They are not in this repository and are not synced to other devices.
-- With a Gemini key saved, your resume is sent to Google whenever Gemini is used. Check Google's current terms for how data from the API is handled.
+- Your profile and resume are stored in Chrome's extension storage on your computer. They are not in this repository and are not synced to other devices.
+- The Gemini API key is stored in Chrome's local extension storage and sent to the local Python service only when Gemini is used. Resume data passes through the local service to Google. Check Google's current terms for how data from the API is handled.
 - The exported profile JSON contains personal details (email, phone). Do not commit it or share it.
 - Do not commit an API key.
 
@@ -64,17 +72,22 @@ Workday-autofill/
 ├── popup.js          Profile editing, resume import, fill button
 ├── parser.js         Offline resume text to profile parser
 ├── extract.js        Resume file to text (PDF via pdf.js, DOCX unzip, TXT)
-├── ai.js             Optional Gemini resume reader
+├── ai.js             Streams requests to the local Python service
+├── server.py         Local Gemini API, streaming and schema validation
+├── requirements.txt  Python service dependencies
+├── tests/            Python service schema and retry tests
 ├── lib/              Bundled pdf.js (pdf.min.mjs, pdf.worker.min.mjs)
 └── icons/            Extension icons
 ```
+
+Run the Python service tests with `python -m unittest discover -s tests -v`.
 
 ## Permissions
 
 - `storage` and `unlimitedStorage`: save your profile and resume locally.
 - `activeTab` and `scripting`: run the filler on the current page.
 - Host access to `*.myworkdayjobs.com`, `*.myworkdaysite.com` and `*.workday.com`: fill Workday forms.
-- Host access to `generativelanguage.googleapis.com`: only used for the optional Gemini reader.
+- Host access to `127.0.0.1:8000`: only used for the optional local Python Gemini service.
 
 ## Third-party software
 
@@ -82,4 +95,4 @@ The `lib/` folder contains [pdf.js](https://github.com/mozilla/pdf.js) by Mozill
 
 ## Status
 
-Tested with sample PDF, DOCX and TXT resumes and a simulated Gemini response. Fields on live Workday pages may need adjustments for individual company sites.
+Python schema, retry, and local API tests pass. A live Gemini request requires a configured API key. Fields on live Workday pages may need adjustments for individual company sites.
