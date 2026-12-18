@@ -10,6 +10,26 @@
     for (const id of ids) { const el = byId(root, id); if (el) return el; }
     return null;
   };
+  const normalizeQuestion = (text) => (text || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const standardFieldLabels = new Set([
+    'first name', 'middle name', 'last name', 'legal first name', 'legal middle name',
+    'legal last name', 'preferred name', 'email', 'email address',
+    'phone', 'phone number', 'phone type', 'phone country code', 'country phone code',
+    'country', 'country region', 'state', 'state region', 'province', 'city',
+    'postal code', 'zip code', 'postal zip code',
+    'address', 'address line 1', 'address line 2', 'linkedin', 'linkedin profile',
+    'github', 'github profile', 'portfolio',
+    'website', 'how did you hear about us', 'skills', 'job title', 'company', 'work location',
+    'company name', 'location', 'start date', 'end date', 'start month', 'start year',
+    'end month', 'end year', 'currently work here', 'description', 'school',
+    'degree', 'field of study', 'gpa', 'start year', 'end year', 'start year attended',
+    'first year attended', 'last year attended',
+  ]);
 
   async function waitFor(fn, timeout = 2500) {
     const start = Date.now();
@@ -62,13 +82,13 @@
   const optionNodes = () =>
     [...document.querySelectorAll('[role="option"],[data-automation-id="promptOption"]')].filter(visible);
 
-  async function pickDropdown(wrapper, text) {
+  async function pickDropdown(wrapper, text, timeout = 2500) {
     const btn = ctl(wrapper);
     if (!btn) return false;
     const current = norm(btn.textContent);
     if (current && current !== 'select one' && current.includes(norm(text))) return true;
     click(btn);
-    const opts = await waitFor(() => { const o = optionNodes(); return o.length ? o : null; });
+    const opts = await waitFor(() => { const o = optionNodes(); return o.length ? o : null; }, timeout);
     if (!opts) return false;
     const m = bestMatch(opts, text);
     if (m) { click(m); await sleep(250); return true; }
@@ -76,12 +96,12 @@
     return false;
   }
 
-  async function pickPrompt(wrapper, text, allowFirst = false) {
+  async function pickPrompt(wrapper, text, allowFirst = false, timeout = 3000) {
     const input = wrapper.matches('input') ? wrapper : wrapper.querySelector('input:not([type=hidden])');
     if (!input) return false;
     setText(input, text);
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-    const opts = await waitFor(() => { const o = optionNodes(); return o.length ? o : null; }, 3000);
+    const opts = await waitFor(() => { const o = optionNodes(); return o.length ? o : null; }, timeout);
     if (!opts) return false;
     const m = bestMatch(opts, text) || (allowFirst ? opts[0] : null);
     if (!m) return false;
@@ -98,6 +118,14 @@
   }
 
   const has = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+  let fillToast = null;
+  const reportProgress = (step) => {
+    if (fillToast) {
+      fillToast.textContent = `Filling: ${step}…`;
+      fillToast.style.display = 'block';
+    }
+    chrome.runtime.sendMessage({ type: 'WD_FILL_PROGRESS', step }).catch(() => {});
+  };
 
   // ---------- Resume upload ----------
   async function uploadResume(report) {
@@ -138,71 +166,235 @@
   }
 
   async function setDate(scope, month, year) {
-    const m = scope.querySelector('[data-automation-id="dateSectionMonth-input"]');
-    const y = scope.querySelector('[data-automation-id="dateSectionYear-input"]');
+    const inputs = [...scope.querySelectorAll('input:not([type=hidden])')];
+    const describe = (input) => [
+      input.getAttribute('aria-label'),
+      input.getAttribute('placeholder'),
+      input.getAttribute('data-automation-id'),
+      input.name,
+    ].filter(Boolean).join(' ').toLowerCase();
+    const m = scope.querySelector('[data-automation-id="dateSectionMonth-input"]') ||
+      inputs.find((input) => /month|\bmm\b/.test(describe(input)));
+    const y = scope.querySelector('[data-automation-id="dateSectionYear-input"]') ||
+      inputs.find((input) => /year|\byyyy?\b/.test(describe(input)));
     if (m && has(month)) setText(m, String(month).padStart(2, '0'));
     if (y && has(year)) setText(y, String(year));
     return !!((m && has(month)) || (y && has(year)));
   }
 
+  async function fillExperienceByLabels(list, report) {
+    const rules = [
+      { labels: ['job title', 'position'], value: (entry) => entry.title },
+      { labels: ['company name', 'employer', 'company'], value: (entry) => entry.company },
+      { labels: ['work location', 'location'], value: (entry) => entry.location },
+      { labels: ['description', 'responsibilities'], value: (entry) => entry.description },
+      { labels: ['start date', 'from date'], date: (entry) => [entry.startMonth, entry.startYear] },
+      { labels: ['start month'], value: (entry) => entry.startMonth },
+      { labels: ['end date', 'to date'], date: (entry) => [entry.endMonth, entry.endYear] },
+      { labels: ['end month'], value: (entry) => entry.endMonth },
+      { labels: ['currently work here', 'i currently work here'], value: (entry) => entry.current ? 'Yes' : 'No' },
+    ];
+    const fields = [...document.querySelectorAll('[data-automation-id^="formField"]')].filter(visible);
+    const fieldsByRule = rules.map((rule) => {
+      const aliases = rule.labels.map(normalizeQuestion);
+      return fields.filter((field) => {
+        const label = normalizeQuestion(
+          field.querySelector('label,legend')?.textContent || field.getAttribute('aria-label') || ''
+        );
+        return aliases.some((alias) => label.includes(alias));
+      });
+    });
+
+    if (!fieldsByRule[0].length && !fieldsByRule[1].length) {
+      report.unavailable.push('Experience fields were not found on this step');
+      return;
+    }
+
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      let filled = false;
+      for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex++) {
+        const rule = rules[ruleIndex];
+        const field = fieldsByRule[ruleIndex][i];
+        if (!field) continue;
+        if (rule.date) {
+          const [month, yearValue] = rule.date(entry);
+          if (has(month) || has(yearValue)) {
+            filled = (await setDate(field, month, yearValue)) || filled;
+          }
+        } else {
+          const value = rule.value(entry);
+          if (has(value)) filled = (await answerField(field, String(value))) || filled;
+        }
+      }
+      if (filled) report.filled.push(`Experience ${i + 1}: ${entry.company || entry.title || ''}`);
+    }
+  }
+
   async function fillExperience(list, report) {
+    if (!list.length) return;
     const section = byId(document, 'workExperienceSection');
-    if (!section || !list.length) return;
+    if (!section) return fillExperienceByLabels(list, report);
     await ensureBlocks(section, 'workExperience', list.length);
     const blocks = blocksOf(section, 'workExperience');
+    if (!blocks.length) return fillExperienceByLabels(list, report);
+    let filledEntries = 0;
     for (let i = 0; i < Math.min(blocks.length, list.length); i++) {
       const b = blocks[i], e = list[i];
-      const t = (id, v) => { const el = ctl(byId(b, id)); if (el && has(v)) { setText(el, v); return true; } return false; };
-      t('jobTitle', e.title); t('company', e.company); t('location', e.location);
-      const desc = b.querySelector('textarea'); if (desc && has(e.description)) setText(desc, e.description);
+      let filled = false;
+      const t = (id, v) => {
+        const el = ctl(byId(b, id));
+        if (!el || !has(v)) return false;
+        setText(el, v);
+        return true;
+      };
+      filled = t('jobTitle', e.title) || filled;
+      filled = t('company', e.company) || filled;
+      filled = t('location', e.location) || filled;
+      const desc = b.querySelector('textarea');
+      if (desc && has(e.description)) { setText(desc, e.description); filled = true; }
       const cur = b.querySelector('[data-automation-id="currentlyWorkHere"] input, input[type=checkbox]');
-      if (cur && !!cur.checked !== !!e.current) click(cur);
+      if (cur) {
+        if (!!cur.checked !== !!e.current) click(cur);
+        filled = true;
+      }
       const start = byId(b, 'formField-startDate') || b;
-      await setDate(start, e.startMonth, e.startYear);
+      filled = await setDate(start, e.startMonth, e.startYear) || filled;
       if (!e.current) {
         const end = byId(b, 'formField-endDate');
-        if (end) await setDate(end, e.endMonth, e.endYear);
+        if (end) filled = await setDate(end, e.endMonth, e.endYear) || filled;
       }
-      report.filled.push(`Experience ${i + 1}: ${e.company || e.title || ''}`);
+      if (filled) {
+        filledEntries++;
+        report.filled.push(`Experience ${i + 1}: ${e.company || e.title || ''}`);
+      }
+    }
+    if (!filledEntries) await fillExperienceByLabels(list, report);
+  }
+
+  async function fillEducationByLabels(list, report) {
+    const rules = [
+      { labels: ['school name', 'school', 'university', 'college', 'institution'], key: 'school', suggest: true },
+      { labels: ['degree'], key: 'degree', suggest: true },
+      { labels: ['field of study', 'major'], key: 'field', suggest: true, allowFirst: true },
+      { labels: ['gpa', 'cgpa'], key: 'gpa' },
+      { labels: ['first year attended', 'start year attended'], key: 'startYear' },
+      { labels: ['last year attended', 'end year attended'], key: 'endYear' },
+    ];
+    const fields = [...document.querySelectorAll('[data-automation-id^="formField"]')].filter(visible);
+    const fieldsByRule = rules.map((rule) => {
+      const aliases = rule.labels.map(normalizeQuestion);
+      return fields.filter((field) => {
+        const label = normalizeQuestion(
+          field.querySelector('label,legend')?.textContent || field.getAttribute('aria-label') || ''
+        );
+        return aliases.some((alias) => label.includes(alias));
+      });
+    });
+
+    if (!fieldsByRule[0].length && !fieldsByRule[1].length) {
+      report.unavailable.push('Education fields were not found on this step');
+      return;
+    }
+
+    for (let i = 0; i < list.length; i++) {
+      const entry = list[i];
+      let filled = false;
+      for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex++) {
+        const rule = rules[ruleIndex];
+        const field = fieldsByRule[ruleIndex][i];
+        const value = entry[rule.key];
+        if (!field || !has(value)) continue;
+        if (rule.suggest) {
+          let matched = await smartPick(field, String(value), !!rule.allowFirst);
+          if (!matched) matched = await answerField(field, String(value));
+          filled = matched || filled;
+        } else {
+          filled = await answerField(field, String(value)) || filled;
+        }
+      }
+      if (filled) report.filled.push(`Education ${i + 1}: ${entry.school || ''}`);
     }
   }
 
   async function fillEducation(list, report) {
+    if (!list.length) return;
     const section = byId(document, 'educationSection');
-    if (!section || !list.length) return;
+    if (!section) return fillEducationByLabels(list, report);
     await ensureBlocks(section, 'education', list.length);
     const blocks = blocksOf(section, 'education');
+    if (!blocks.length) return fillEducationByLabels(list, report);
+    let filledEntries = 0;
     for (let i = 0; i < Math.min(blocks.length, list.length); i++) {
       const b = blocks[i], e = list[i];
+      let filled = false;
       const school = byId(b, 'school') || byId(b, 'schoolName');
-      if (school && has(e.school)) await smartPick(school, e.school, false) || ctl(school) && setText(ctl(school), e.school);
+      if (school && has(e.school)) {
+        let matched = await smartPick(school, e.school, false);
+        if (!matched) {
+          const control = ctl(school);
+          if (control?.matches('input,textarea')) { setText(control, e.school); matched = true; }
+          else matched = await answerField(school, e.school);
+        }
+        filled = matched || filled;
+      }
       const degree = byId(b, 'degree');
-      if (degree && has(e.degree)) await smartPick(degree, e.degree, false);
+      if (degree && has(e.degree)) {
+        let matched = await smartPick(degree, e.degree, false);
+        if (!matched) matched = await answerField(degree, e.degree);
+        filled = matched || filled;
+      }
       const field = byId(b, 'fieldOfStudy');
-      if (field && has(e.field)) await smartPick(field, e.field, true);
-      const gpa = ctl(byId(b, 'gpa')); if (gpa && has(e.gpa)) setText(gpa, e.gpa);
+      if (field && has(e.field)) {
+        let matched = await smartPick(field, e.field, true);
+        if (!matched) matched = await answerField(field, e.field);
+        filled = matched || filled;
+      }
+      const gpa = ctl(byId(b, 'gpa'));
+      if (gpa && has(e.gpa)) { setText(gpa, e.gpa); filled = true; }
       const fy = b.querySelector('[data-automation-id="formField-firstYearAttended"] input,[data-automation-id="firstYearAttended"] input');
       const ly = b.querySelector('[data-automation-id="formField-lastYearAttended"] input,[data-automation-id="lastYearAttended"] input');
-      if (fy && has(e.startYear)) setText(fy, e.startYear);
-      if (ly && has(e.endYear)) setText(ly, e.endYear);
-      report.filled.push(`Education ${i + 1}: ${e.school || ''}`);
+      if (fy && has(e.startYear)) { setText(fy, e.startYear); filled = true; }
+      if (ly && has(e.endYear)) { setText(ly, e.endYear); filled = true; }
+      if (filled) {
+        filledEntries++;
+        report.filled.push(`Education ${i + 1}: ${e.school || ''}`);
+      }
     }
+    if (!filledEntries) await fillEducationByLabels(list, report);
   }
 
   async function fillSkills(skills, report) {
+    if (!has(skills)) return;
+    const skillField = [...document.querySelectorAll('[data-automation-id^="formField"]')].find((field) => {
+      const label = normalizeQuestion(
+        field.querySelector('label,legend')?.textContent || field.getAttribute('aria-label') || ''
+      );
+      return visible(field) && (label === 'skills' || label.includes('technical skill') || label.includes('list your skills'));
+    });
     const section = byId(document, 'skillsSection');
-    if (!section || !has(skills)) return;
-    const input = section.querySelector('input:not([type=hidden])');
-    if (!input) return;
+    const target = section?.querySelector('input:not([type=hidden])') ? section : skillField || section;
+    if (!target) {
+      report.unavailable.push('Skills field was not found on this step');
+      return;
+    }
+    const input = target.querySelector('input:not([type=hidden])');
+    if (!input) {
+      report.unavailable.push('Skills input was not found on this step');
+      return;
+    }
     let n = 0;
+    let skipped = 0;
     for (const s of skills.split(',').map((x) => x.trim()).filter(Boolean)) {
-      if (await pickPrompt(section, s, true)) n++;
+      if (await pickPrompt(target, s, true, 500)) n++;
+      else skipped++;
     }
     if (n) report.filled.push(`Skills (${n})`);
+    if (skipped) report.skipped.push(`Skills (${skipped} not matched)`);
   }
 
   // ---------- Label-based question matching ----------
-  async function answerField(field, answer) {
+  async function answerField(field, answer, dropdownTimeout = 2500) {
     const radios = [...field.querySelectorAll('input[type=radio]')];
     if (radios.length) {
       const target = radios.find((r) => {
@@ -212,7 +404,16 @@
       if (target) { click(target); return true; }
       return false;
     }
-    if (field.querySelector('button[aria-haspopup]')) return pickDropdown(field, answer);
+    if (field.querySelector('button[aria-haspopup]')) return pickDropdown(field, answer, dropdownTimeout);
+    const select = field.querySelector('select');
+    if (select) {
+      const option = bestMatch([...select.options], answer);
+      if (!option) return false;
+      select.value = option.value;
+      select.dispatchEvent(new Event('input', { bubbles: true }));
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    }
     const cb = field.querySelector('input[type=checkbox]');
     if (cb) {
       const want = /^(yes|true|y|1)$/i.test(answer.trim());
@@ -230,6 +431,30 @@
 
   async function fillByLabels(p, report) {
     const rules = [
+      { q: 'phone country code', a: p.phoneCode },
+      { q: 'country phone code', a: p.phoneCode },
+      { q: 'phone code', a: p.phoneCode },
+      { q: 'address line 1', a: p.addressLine1 },
+      { q: 'address line 2', a: p.addressLine2 },
+      { q: 'first name', a: p.firstName },
+      { q: 'middle name', a: p.middleName },
+      { q: 'last name', a: p.lastName },
+      { q: 'email address', a: p.email },
+      { q: 'email', a: p.email },
+      { q: 'phone number', a: p.phone },
+      { q: 'telephone', a: p.phone },
+      { q: 'phone', a: p.phone },
+      { q: 'postal code', a: p.postalCode },
+      { q: 'zip code', a: p.postalCode },
+      { q: 'city', a: p.city },
+      { q: 'state / region', a: p.state },
+      { q: 'state region', a: p.state },
+      { q: 'state', a: p.state },
+      { q: 'province', a: p.state },
+      { q: 'country / region', a: p.country },
+      { q: 'country region', a: p.country },
+      { q: 'country', a: p.country },
+      { q: 'how did you hear about us', a: p.howHeard },
       { q: 'linkedin', a: p.linkedin },
       { q: 'github', a: p.github },
       { q: 'portfolio', a: p.portfolio },
@@ -237,22 +462,56 @@
       ...(p.custom || []),
     ].filter((r) => has(r.q) && has(r.a));
 
-    const fields = [...document.querySelectorAll('[data-automation-id^="formField"]')];
+    const fields = [...document.querySelectorAll('[data-automation-id^="formField"]')].filter(visible);
+    let matchedCount = 0;
     for (const f of fields) {
       const label = norm((f.querySelector('label,legend') || {}).textContent || '');
       if (!label) continue;
       const rule = rules.find((r) => label.includes(norm(r.q)));
       if (!rule) continue;
-      if (await answerField(f, String(rule.a))) report.filled.push(`"${label.slice(0, 40)}"`);
+      matchedCount++;
+      reportProgress(`answering question ${matchedCount}: ${label.slice(0, 36)}`);
+      if (await answerField(f, String(rule.a), 1000)) {
+        report.filled.push(`"${label.slice(0, 40)}"`);
+      } else {
+        report.skipped.push(`"${label.slice(0, 40)}"`);
+      }
     }
+  }
+
+  function scanQuestions() {
+    const questions = new Set();
+    const fields = [...document.querySelectorAll('[data-automation-id^="formField"]')];
+    for (const field of fields) {
+      if (!visible(field)) continue;
+      const hasControl = field.querySelector(
+        'input,textarea,select,button,[role="combobox"],[role="textbox"],[role="radio"],[role="checkbox"],[contenteditable="true"]'
+      );
+      if (!hasControl) continue;
+      const labelledBy = (field.getAttribute('aria-labelledby') || '')
+        .split(/\s+/)
+        .map((id) => document.getElementById(id)?.textContent || '')
+        .join(' ');
+      const label = (
+        field.querySelector('label,legend')?.textContent ||
+        field.getAttribute('aria-label') ||
+        labelledBy
+      ).replace(/\s*\*\s*/g, ' ').replace(/\s+/g, ' ').replace(/\s*:\s*$/, '').trim();
+      const normalized = normalizeQuestion(label);
+      if (!label || label.length > 240 || !normalized || standardFieldLabels.has(normalized)) continue;
+      questions.add(label);
+    }
+    return [...questions];
   }
 
   // ---------- Main ----------
   async function fillPage() {
+    reportProgress('loading your saved profile');
     const { profile: p } = await chrome.storage.local.get('profile');
-    const report = { filled: [], skipped: [] };
+    const report = { filled: [], skipped: [], unavailable: [] };
     if (!p) { report.error = 'No profile saved yet. Open the extension and fill in your details.'; return report; }
 
+    reportProgress('uploading your resume');
     await uploadResume(report);
 
     const textMap = [
@@ -275,6 +534,7 @@
     ];
 
     // Dropdowns that other fields depend on go first (country -> state)
+    reportProgress('filling contact details');
     for (const [ids, val, first] of pickMap.slice(0, 2)) {
       const w = firstOf(document, ids);
       if (w && has(val)) (await smartPick(w, val, first)) ? report.filled.push(ids[0]) : report.skipped.push(ids[0]);
@@ -288,14 +548,22 @@
       if (w && has(val)) (await smartPick(w, val, first)) ? report.filled.push(ids[0]) : report.skipped.push(ids[0]);
     }
 
+    reportProgress('filling work experience');
     await fillExperience(p.experience || [], report);
+    reportProgress('filling education');
     await fillEducation(p.education || [], report);
+    reportProgress('filling skills');
     await fillSkills(p.skills, report);
+    reportProgress('filling custom questions');
     await fillByLabels(p, report);
     return report;
   }
 
   chrome.runtime.onMessage.addListener((msg, _s, send) => {
+    if (msg && msg.type === 'WD_SCAN_QUESTIONS') {
+      send({ questions: scanQuestions() });
+      return;
+    }
     if (msg && msg.type === 'WD_FILL') {
       fillPage().then(send).catch((e) => send({ filled: [], skipped: [], error: String(e) }));
       return true;
@@ -304,7 +572,7 @@
 
   // ---------- Floating button ----------
   function mountButton() {
-    if (document.getElementById('wd-autofill-host')) return;
+    document.getElementById('wd-autofill-host')?.remove();
     const host = document.createElement('div');
     host.id = 'wd-autofill-host';
     const root = host.attachShadow({ mode: 'open' });
@@ -319,11 +587,27 @@
       </style>
       <div class="toast"></div><button type="button">Autofill</button>`;
     const btn = root.querySelector('button'), toast = root.querySelector('.toast');
+    fillToast = toast;
     btn.addEventListener('click', async () => {
       btn.textContent = 'Filling…'; btn.disabled = true;
-      const r = await fillPage();
-      btn.textContent = 'Autofill'; btn.disabled = false;
-      toast.textContent = r.error || `Filled ${r.filled.length} item(s)${r.skipped.length ? `, ${r.skipped.length} need a manual look` : ''}. Review before continuing.`;
+      toast.textContent = 'Starting autofill…';
+      toast.style.display = 'block';
+      let message;
+      try {
+        const report = await fillPage();
+        message = report.error || (report.filled.length
+          ? `Filled ${report.filled.length} item(s)${report.skipped.length ? `, ${report.skipped.length} need a manual look` : ''}. Review before continuing.`
+          : `No saved profile values matched this step.${report.unavailable.length ? ` ${report.unavailable.join('; ')}.` : ''}${report.skipped.length ? ` ${report.skipped.join('; ')}.` : ''} For application questions, scan them in the Questions tab and add answers.`);
+      } catch (error) {
+        const detail = error.message || String(error);
+        message = detail.includes('Extension context invalidated')
+          ? 'The extension was reloaded. Refresh this Workday tab, then click Autofill again.'
+          : `Autofill failed: ${detail}`;
+      } finally {
+        btn.textContent = 'Autofill';
+        btn.disabled = false;
+      }
+      toast.textContent = message;
       toast.style.display = 'block';
       setTimeout(() => (toast.style.display = 'none'), 6000);
     });

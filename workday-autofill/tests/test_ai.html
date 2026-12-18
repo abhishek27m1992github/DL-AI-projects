@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Gemini client tests</title>
+<pre id="result">Running…</pre>
+<script src="../ai.js"></script>
+<script src="baseline.js"></script>
+<script>
+  const result = document.getElementById('result');
+  const assert = (condition, message) => {
+    if (!condition) throw new Error(message);
+  };
+  const profile = {
+    firstName: 'Avery', middleName: '', lastName: 'Example', email: 'avery@example.test',
+    phone: '4155550132', phoneCode: '', country: '', city: '', state: '', postalCode: '',
+    addressLine1: '', linkedin: '', github: '', portfolio: '', skills: 'JavaScript, SQL',
+    experience: [{
+      title: 'Engineer', company: 'Northstar Labs', location: '', startMonth: '01',
+      startYear: '2022', endMonth: '', endYear: '', current: true, description: 'Built software.',
+    }],
+    education: [{
+      school: 'Example University', degree: 'B.S.', field: 'Computer Science',
+      gpa: '', startYear: '2018', endYear: '2022',
+    }],
+  };
+  const response = (text, status = 200) => {
+    const body = status === 200
+      ? `data: ${JSON.stringify({
+        candidates: [{ content: { parts: [{ text }] } }],
+        usageMetadata: { promptTokenCount: 100, totalTokenCount: 120 },
+      })}\n\n`
+      : JSON.stringify({ error: { code: status, message: 'temporary failure' } });
+    return new Response(body, {
+      status,
+      headers: { 'Content-Type': status === 200 ? 'text/event-stream' : 'application/json' },
+    });
+  };
+
+  (async () => {
+    const originalFetch = window.fetch;
+    try {
+      let request;
+      let streamed = '';
+      window.fetch = async (url, options) => {
+        request = { url, options, body: JSON.parse(options.body) };
+        return response(JSON.stringify(profile));
+      };
+      const parsed = await GeminiParser.parse({
+        key: 'test-key',
+        model: 'gemini-3.5-flash-lite',
+        text: 'Synthetic resume text',
+        onChunk: (chunk) => { streamed += chunk; },
+      });
+      assert(parsed.firstName === 'Avery', 'valid profile was not returned');
+      assert(streamed === JSON.stringify(profile), 'response text was not streamed');
+      assert(request.url.includes('gemini-3.5-flash-lite:streamGenerateContent?alt=sse'), 'stream endpoint/model mismatch');
+      assert(request.options.headers['x-goog-api-key'] === 'test-key', 'API key header missing');
+      assert(request.body.generationConfig.responseMimeType === 'application/json', 'JSON response mode missing');
+      assert(request.body.generationConfig.responseJsonSchema.additionalProperties === false, 'strict schema missing');
+
+      const requests = [];
+      const attemptMetrics = [];
+      const retries = [];
+      const outputs = ['{', JSON.stringify({ firstName: 'Avery' }), JSON.stringify(profile)];
+      window.fetch = async (_url, options) => {
+        requests.push(JSON.parse(options.body));
+        return response(outputs[requests.length - 1]);
+      };
+      await GeminiParser.parse({
+        key: 'test-key',
+        model: 'gemini-3.8-flash',
+        text: 'Retry fixture',
+        onAttempt: (attempt) => attemptMetrics.push(attempt),
+        onRetry: (error, nextAttempt) => retries.push({ error, nextAttempt }),
+      });
+      assert(requests.length === 3, 'did not stop after the third total attempt');
+      assert(attemptMetrics[0].validJSON === false, 'invalid JSON was not recorded');
+      assert(attemptMetrics[1].validJSON && !attemptMetrics[1].schemaValid, 'schema failure was not recorded');
+      assert(attemptMetrics[2].schemaValid, 'valid schema was not recorded');
+      assert(requests[1].contents[0].parts[0].text.includes('Validation error:'), 'first retry omitted the validation error');
+      assert(requests[2].contents[0].parts[0].text.includes('Validation error:'), 'second retry omitted the validation error');
+      assert(retries.length === 2 && retries[1].nextAttempt === 3, 'retry callbacks do not report three total attempts');
+
+      let apiAttempts = 0;
+      window.fetch = async () => {
+        apiAttempts++;
+        return apiAttempts === 1 ? response('', 503) : response(JSON.stringify(profile));
+      };
+      await GeminiParser.parse({ key: 'test-key', text: 'Transient API fixture' });
+      assert(apiAttempts === 2, 'transient 503 was not retried');
+
+      let benchmarkRequests = 0;
+      const benchmarkInputs = [];
+      window.fetch = async (_url, options) => {
+        benchmarkRequests++;
+        benchmarkInputs.push(JSON.parse(options.body).contents[0].parts[0].text);
+        return response(JSON.stringify(profile));
+      };
+      const benchmark = await GeminiBaseline.run({ key: 'test-key' });
+      assert(benchmarkRequests === 2, 'baseline did not run the single resume against both models');
+      assert(benchmarkInputs[0] === benchmarkInputs[1], 'models did not receive the same synthetic resume');
+      assert(benchmark.rows.every((row) => row.caseCount === 1 && row.successCount === 1), 'baseline success count is incorrect');
+      assert(benchmark.rows.every((row) => row.validJsonRate === 1), 'baseline valid-JSON rate is incorrect');
+      assert(benchmark.rows.every((row) => row.costComplete && row.costUsd > 0), 'baseline usage-based cost is missing');
+      result.textContent = 'All Gemini client tests passed.';
+    } catch (error) {
+      result.textContent = `FAILED: ${error.message}`;
+      throw error;
+    } finally {
+      window.fetch = originalFetch;
+    }
+  })();
+</script>

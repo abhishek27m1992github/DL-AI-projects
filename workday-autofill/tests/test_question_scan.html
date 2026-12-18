@@ -1,0 +1,166 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Workday autofill compatibility and reinjection tests</title>
+<div data-automation-id="formField-firstName"><label>First name</label><input></div>
+<div data-automation-id="formField-name-random"><label>First name</label><input id="fallback-first-name"></div>
+<div data-automation-id="formField-email-random"><label>Email address</label><input id="fallback-email"></div>
+<div data-automation-id="formField-exp-title"><label>Job title</label><input id="experience-title"></div>
+<div data-automation-id="formField-exp-company"><label>Company name</label><input id="experience-company"></div>
+<div data-automation-id="formField-exp-location"><label>Work location</label><input id="experience-location"></div>
+<div data-automation-id="formField-exp-start-date"><label>Start date</label><input data-automation-id="dateSectionMonth-input" aria-label="Month"><input data-automation-id="dateSectionYear-input" aria-label="Year"></div>
+<div data-automation-id="formField-exp-end-date"><label>End date</label><input data-automation-id="dateSectionMonth-input" aria-label="Month"><input data-automation-id="dateSectionYear-input" aria-label="Year"></div>
+<div data-automation-id="formField-exp-description"><label>Description</label><textarea id="experience-description"></textarea></div>
+<div data-automation-id="formField-education-school"><label>School</label><select id="education-school"><option>Example University</option></select></div>
+<div data-automation-id="formField-education-degree"><label>Degree</label><select id="education-degree"><option>Bachelor of Science</option></select></div>
+<div data-automation-id="formField-education-field"><label>Field of study</label><select id="education-field"><option>Computer Science</option></select></div>
+<div data-automation-id="formField-education-gpa"><label>GPA</label><input id="education-gpa"></div>
+<div data-automation-id="formField-education-start"><label>First year attended</label><input id="education-start"></div>
+<div data-automation-id="formField-education-end"><label>Last year attended</label><input id="education-end"></div>
+<div data-automation-id="formField-skills"><label>Skills</label><input id="skills-input"></div>
+<div role="option">JavaScript</div>
+<div data-automation-id="formField-eligibility"><label>Are you authorized to work in the United States?</label><input></div>
+<div data-automation-id="formField-location"><label>Preferred office location</label><input></div>
+<div data-automation-id="formField-location-duplicate"><label>Preferred office location</label><input></div>
+<div data-automation-id="formField-hidden-answer" style="display:none"><label>Preferred office location</label><input id="hidden-answer"></div>
+<div data-automation-id="formField-hidden" style="display:none"><label>Hidden test question</label><input></div>
+<pre id="result">Running…</pre>
+<script>
+  window.chrome = {
+    runtime: {
+      onMessage: { addListener: (listener) => { window.messageListener = listener; } },
+      sendMessage: (message) => {
+        if (message.type === 'WD_FILL_PROGRESS') window.fillSteps.push(message.step);
+        return Promise.resolve();
+      },
+    },
+    storage: {
+      local: {
+        get: async (key) => key === 'profile' ? { profile: window.testProfile } : {},
+      },
+    },
+  };
+  window.fillSteps = [];
+  window.testProfile = {
+    firstName: 'Avery',
+    email: 'avery@example.test',
+    experience: [{
+      title: 'Software Engineer',
+      company: 'Example Company',
+      location: 'Remote',
+      startMonth: '03',
+      startYear: '2021',
+      endMonth: '08',
+      endYear: '2024',
+      current: false,
+      description: 'Built and maintained software.',
+    }],
+    education: [{
+      school: 'Example University',
+      degree: 'Bachelor of Science',
+      field: 'Computer Science',
+      gpa: '3.8',
+      startYear: '2017',
+      endYear: '2021',
+    }],
+    skills: 'JavaScript',
+    custom: [{ q: 'preferred office location', a: 'Remote' }],
+  };
+</script>
+<script src="../content.js"></script>
+<script>
+  const result = document.getElementById('result');
+  (async () => {
+    try {
+      const response = await new Promise((resolve) => {
+        window.messageListener({ type: 'WD_SCAN_QUESTIONS' }, {}, resolve);
+      });
+      const expected = [
+        'Are you authorized to work in the United States?',
+        'Preferred office location',
+      ];
+      if (JSON.stringify(response.questions) !== JSON.stringify(expected)) {
+        throw new Error(`Unexpected scanned questions: ${JSON.stringify(response.questions)}`);
+      }
+      const fillReport = await new Promise((resolve) => {
+        window.messageListener({ type: 'WD_FILL' }, {}, resolve);
+      });
+      if (document.getElementById('fallback-first-name').value !== 'Avery' ||
+          document.getElementById('fallback-email').value !== 'avery@example.test' ||
+          document.getElementById('experience-title').value !== 'Software Engineer' ||
+          document.getElementById('experience-company').value !== 'Example Company' ||
+          document.getElementById('experience-location').value !== 'Remote' ||
+          document.getElementById('experience-description').value !== 'Built and maintained software.' ||
+          document.querySelector('[data-automation-id="formField-exp-start-date"] [aria-label="Month"]').value !== '03' ||
+          document.querySelector('[data-automation-id="formField-exp-start-date"] [aria-label="Year"]').value !== '2021' ||
+          document.querySelector('[data-automation-id="formField-exp-end-date"] [aria-label="Month"]').value !== '08' ||
+          document.querySelector('[data-automation-id="formField-exp-end-date"] [aria-label="Year"]').value !== '2024' ||
+          document.getElementById('education-school').value !== 'Example University' ||
+          document.getElementById('education-degree').value !== 'Bachelor of Science' ||
+          document.getElementById('education-field').value !== 'Computer Science' ||
+          document.getElementById('education-gpa').value !== '3.8' ||
+          document.getElementById('education-start').value !== '2017' ||
+          document.getElementById('education-end').value !== '2021' ||
+          document.getElementById('skills-input').value !== 'JavaScript' ||
+          document.getElementById('hidden-answer').value !== '' ||
+          !window.fillSteps.some((step) => step.startsWith('answering question')) ||
+          fillReport.filled.length < 2) {
+        throw new Error(`Label fallback did not fill profile fields: ${JSON.stringify(fillReport)}`);
+      }
+
+      const host = document.getElementById('wd-autofill-host');
+      const button = host.shadowRoot.querySelector('button');
+      const toast = host.shadowRoot.querySelector('.toast');
+      const waitForButton = async () => {
+        const deadline = Date.now() + 1000;
+        while (button.disabled && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+        }
+        if (button.disabled) throw new Error('Autofill button did not recover.');
+      };
+
+      chrome.storage.local.get = async () => { throw new Error('Simulated storage failure'); };
+      button.click();
+      await waitForButton();
+      if (button.textContent !== 'Autofill' || !toast.textContent.includes('Simulated storage failure')) {
+        throw new Error('Autofill button did not show the failure and reset.');
+      }
+
+      chrome.storage.local.get = async () => ({ profile: {} });
+      button.click();
+      await waitForButton();
+      if (!toast.textContent.includes('No saved profile values matched this step')) {
+        throw new Error('Autofill did not report that no fields matched.');
+      }
+
+      delete window.__wdAutofillLoaded;
+      const reloadScript = document.createElement('script');
+      reloadScript.src = '../content.js';
+      await new Promise((resolve, reject) => {
+        reloadScript.onload = resolve;
+        reloadScript.onerror = () => reject(new Error('Could not reload the content script.'));
+        document.body.appendChild(reloadScript);
+      });
+      const refreshedHost = document.getElementById('wd-autofill-host');
+      if (!refreshedHost || refreshedHost === host || host.isConnected) {
+        throw new Error('Reinjection did not replace the stale floating button.');
+      }
+
+      const refreshedButton = refreshedHost.shadowRoot.querySelector('button');
+      const refreshedToast = refreshedHost.shadowRoot.querySelector('.toast');
+      chrome.storage.local.get = async () => { throw new Error('Extension context invalidated'); };
+      refreshedButton.click();
+      const deadline = Date.now() + 1000;
+      while (refreshedButton.disabled && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      if (refreshedButton.disabled ||
+          !refreshedToast.textContent.includes('Refresh this Workday tab')) {
+        throw new Error('Invalidated extension context did not show recovery instructions.');
+      }
+      result.textContent = 'Workday field fallback and reinjection tests passed.';
+    } catch (error) {
+      result.textContent = `FAILED: ${error.message}`;
+      throw error;
+    }
+  })();
+</script>

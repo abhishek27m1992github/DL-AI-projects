@@ -94,31 +94,95 @@ function renderList(key) {
   });
 }
 
+const questionKey = (text) => String(text || '')
+  .normalize('NFKD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase()
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim();
+
 function setStatus(msg, cls = '') { const s = $('status'); s.textContent = msg; s.className = cls; }
+
+let fillingTabId = null;
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg?.type === 'WD_FILL_PROGRESS' && sender.tab?.id === fillingTabId) {
+    setStatus(`Filling: ${msg.step}…`);
+  }
+});
 
 async function fill() {
   const btn = $('fill');
   if (location.search.includes('tab=1')) return setStatus('This is the extension tab. Open your Workday page and click the extension icon there to fill.', 'err');
   btn.disabled = true; setStatus('Filling…');
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const send = () => chrome.tabs.sendMessage(tab.id, { type: 'WD_FILL' });
-  let res;
-  try { res = await send(); }
-  catch {
-    try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-      res = await send();
-    } catch {
-      btn.disabled = false;
-      return setStatus('Open a Workday application page first, then try again.', 'err');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) throw new Error('Open a Workday application page first, then try again.');
+    fillingTabId = tab.id;
+    const send = () => chrome.tabs.sendMessage(tab.id, { type: 'WD_FILL' });
+    await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+    const res = await send();
+    if (!res) throw new Error('The Workday page did not return a fill result. Reload the page and try again.');
+    if (res.error) return setStatus(res.error, 'err');
+    if (!res.filled.length) {
+      const details = [...(res.unavailable || []), ...res.skipped].filter(Boolean);
+      const reason = details.length ? ` ${details.join('; ')}.` : '';
+      return setStatus(`No saved profile values matched this step.${reason} For application questions, scan them in Questions and add answers.`, 'err');
     }
+    const skipped = res.skipped.length ? ` Check manually: ${res.skipped.join(', ')}.` : '';
+    setStatus(`Filled ${res.filled.length} item(s).${skipped} Review, then click Next yourself.`, 'ok');
+  } catch (e) {
+    setStatus(e.message || 'Autofill failed. Reload the Workday page and try again.', 'err');
+  } finally {
+    fillingTabId = null;
+    btn.disabled = false;
   }
-  btn.disabled = false;
-  if (res.error) return setStatus(res.error, 'err');
-  const skipped = res.skipped.length ? ` Check manually: ${res.skipped.join(', ')}.` : '';
-  setStatus(`Filled ${res.filled.length} item(s).${skipped} Review, then click Next yourself.`, 'ok');
 }
 
+async function scanWorkdayQuestions() {
+  const btn = $('scanQuestions');
+  if (location.search.includes('tab=1')) {
+    return setStatus('Open your Workday page, then click the extension icon there to scan its questions.', 'err');
+  }
+  btn.disabled = true;
+  setStatus('Reading visible questions from Workday…');
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab?.id) throw new Error('Open a Workday application page first, then try again.');
+    const send = () => chrome.tabs.sendMessage(tab.id, { type: 'WD_SCAN_QUESTIONS' });
+    let result;
+    try { result = await send(); }
+    catch {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+      result = await send();
+    }
+    if (!Array.isArray(result?.questions)) {
+      throw new Error('Could not read questions. Refresh the Workday tab and try again.');
+    }
+
+    const existing = new Set((profile.custom || []).map((item) => questionKey(item.q)).filter(Boolean));
+    const newQuestions = [];
+    for (const question of result.questions) {
+      const key = questionKey(question);
+      if (!key || [...existing].some((saved) => key.includes(saved) || saved.includes(key))) continue;
+      newQuestions.push(question);
+      existing.add(key);
+    }
+    if (!newQuestions.length) {
+      setStatus(`Read ${result.questions.length} question(s); no new questions to add.`, 'ok');
+      return;
+    }
+
+    profile.custom = profile.custom || [];
+    profile.custom.push(...newQuestions.map((q) => ({ q, a: '' })));
+    save();
+    renderList('custom');
+    setStatus(`Added ${newQuestions.length} new question(s) with blank answers. Review and answer them in the Questions tab.`, 'ok');
+  } catch (error) {
+    setStatus(error.message || 'Could not read questions from this Workday page.', 'err');
+  } finally {
+    btn.disabled = false;
+  }
+}
 
 // ---------- Resume import ----------
 const BASIC_KEYS = ['firstName', 'middleName', 'lastName', 'email', 'phone', 'phoneCode', 'country',
@@ -135,15 +199,14 @@ function showTab(name) {
   document.querySelectorAll('main section').forEach((s) => s.classList.toggle('on', s.id === name));
 }
 
-function applyParsed(parsed, via = '', note = '') {
+function applyParsed(parsed) {
   const overwrite = $('overwrite').checked;
-  const got = [];
   BASIC_KEYS.forEach((k) => {
     if (!parsed[k]) return;
-    if (overwrite || !String(profile[k] || '').trim()) { profile[k] = parsed[k]; got.push(k); }
+    if (overwrite || !String(profile[k] || '').trim()) profile[k] = parsed[k];
   });
   ['experience', 'education'].forEach((k) => {
-    if (parsed[k].length && (overwrite || !profile[k].length)) { profile[k] = parsed[k]; got.push(k); }
+    if (parsed[k].length && (overwrite || !profile[k].length)) profile[k] = parsed[k];
   });
   refreshBasics();
   Object.keys(LISTS).forEach(renderList);
@@ -155,49 +218,41 @@ function applyParsed(parsed, via = '', note = '') {
   if (parsed.experience.length) parts.push(`${parsed.experience.length} job(s)`);
   if (parsed.education.length) parts.push(`${parsed.education.length} education entr${parsed.education.length > 1 ? 'ies' : 'y'}`);
   if (parsed.skills) parts.push('skills');
-  if (!parts.length) { setStatus(`${note}Could not find details in that text. Try pasting your resume text instead.`, 'err'); return; }
+  if (!parts.length) { setStatus('Gemini did not find resume details. Check the file and try again.', 'err'); return; }
   showTab('basics');
-  setStatus(`${note}Read ${via ? 'with ' + via : 'from resume'}: ${parts.join(', ')}. Check each tab, add anything missing, then click Fill this page.`, 'ok');
+  setStatus(`Read with Gemini: ${parts.join(', ')}. Check each tab, add anything missing, then click Fill this page.`, 'ok');
 }
 
-async function importFromBuffer(name, buf, mode = 'auto') {
+async function importFromBuffer(name, buf) {
   const geminiKey = $('geminiKey').value.trim();
   const geminiModel = $('geminiModel').value.trim();
-  await chrome.storage.local.set({ geminiKey, geminiModel });
-  const useAI = mode === 'ai' || (mode === 'auto' && $('useGeminiOnUpload').checked);
   const stream = $('geminiStream');
-  let note = '';
-  if (useAI) {
-    if (!geminiKey) {
-      if (mode === 'ai') return setStatus('Enter your Gemini API key on the Resume tab first.', 'err');
-      note = 'Gemini key missing. Used the offline reader. ';
-    } else {
-      setStatus('Reading resume with Gemini…');
-      stream.textContent = '';
-      stream.hidden = false;
-      try {
-        const isPdf = name.toLowerCase().endsWith('.pdf') && buf.byteLength < 10 * 1024 * 1024;
-        const input = isPdf ? { pdf: buf } : { text: await ResumeExtract.extractText(name, buf, loadPdfjs) };
-        const parsed = await GeminiParser.parse({
-          key: geminiKey,
-          model: geminiModel || GeminiParser.DEFAULT_MODEL,
-          ...input,
-          onChunk: (chunk) => { stream.textContent += chunk; stream.scrollTop = stream.scrollHeight; },
-          onRetry: (error) => { stream.textContent = `Schema validation failed; retrying once:\n${error}\n\n`; },
-        });
-        return applyParsed(parsed, 'Gemini');
-      } catch (e) { note = `Gemini failed (${e.message}). Used the offline reader. `; }
-    }
-  } else {
+  await chrome.storage.local.set({ geminiKey, geminiModel });
+  if (!geminiKey) {
     stream.textContent = '';
     stream.hidden = true;
+    return setStatus('Enter your Gemini API key to extract profile details. The resume is saved for Workday upload.', 'err');
   }
-  setStatus('Reading resume…');
+
+  setStatus('Reading resume with Gemini…');
+  stream.textContent = '';
+  stream.hidden = false;
   try {
-    const text = await ResumeExtract.extractText(name, buf, loadPdfjs);
-    if (text.trim().length < 40) throw new Error('No readable text found (it may be a scanned image). Start the Python service and use Gemini, or paste your resume text.');
-    applyParsed(ResumeParser.parseResume(text), '', note);
-  } catch (e) { setStatus(note + (e.message || 'Could not read the resume.'), 'err'); }
+    const isPdf = name.toLowerCase().endsWith('.pdf') && buf.byteLength < 10 * 1024 * 1024;
+    const input = isPdf ? { pdf: buf } : { text: await ResumeExtract.extractText(name, buf, loadPdfjs) };
+    const parsed = await GeminiParser.parse({
+      key: geminiKey,
+      model: geminiModel || GeminiParser.DEFAULT_MODEL,
+      ...input,
+      onChunk: (chunk) => { stream.textContent += chunk; stream.scrollTop = stream.scrollHeight; },
+      onRetry: (error, nextAttempt) => {
+        stream.textContent = `Attempt failed; retrying (${nextAttempt}/${GeminiParser.MAX_ATTEMPTS}):\n${error}\n\n`;
+      },
+    });
+    applyParsed(parsed);
+  } catch (error) {
+    setStatus(`Gemini failed (${error.message}). The resume is saved, but the profile was not updated.`, 'err');
+  }
 }
 
 const fileToDataUrl = (buf, type) => new Promise((res) => {
@@ -213,24 +268,21 @@ async function handleResumeFile(f) {
   await importFromBuffer(f.name, buf);
 }
 
-async function reparseSaved(mode = 'offline') {
+async function reparseSavedWithGemini() {
   const { resume } = await chrome.storage.local.get('resume');
   if (!resume) return setStatus('No resume saved yet. Upload one first.', 'err');
   const buf = await (await fetch(resume.data)).arrayBuffer();
-  await importFromBuffer(resume.name, buf, mode);
+  await importFromBuffer(resume.name, buf);
 }
 
 async function init() {
-  const stored = await chrome.storage.local.get([
-    'profile', 'resume', 'useGeminiOnUpload', 'geminiKey', 'geminiModel',
-  ]);
+  const stored = await chrome.storage.local.get(['profile', 'resume', 'geminiKey', 'geminiModel']);
   profile = { ...structuredClone(DEFAULTS), ...(stored.profile || {}) };
   bindBasics();
   Object.keys(LISTS).forEach(renderList);
   if (stored.resume) $('resumeName').textContent = `Saved: ${stored.resume.name}`;
-  $('useGeminiOnUpload').checked = !!stored.useGeminiOnUpload;
   $('geminiKey').value = stored.geminiKey || '';
-  $('geminiModel').value = stored.geminiModel || '';
+  $('geminiModel').value = stored.geminiModel || GeminiParser.DEFAULT_MODEL;
 
   document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
     document.querySelectorAll('nav button').forEach((x) => x.setAttribute('aria-selected', x === b));
@@ -240,14 +292,12 @@ async function init() {
   $('addExp').onclick = () => { profile.experience.push({}); save(); renderList('experience'); };
   $('addEdu').onclick = () => { profile.education.push({}); save(); renderList('education'); };
   $('addCus').onclick = () => { profile.custom.push({ q: '', a: '' }); save(); renderList('custom'); };
+  $('scanQuestions').onclick = scanWorkdayQuestions;
 
   $('resumeFile').onchange = (e) => { const f = e.target.files[0]; if (f) handleResumeFile(f); e.target.value = ''; };
   $('geminiKey').oninput = (e) => chrome.storage.local.set({ geminiKey: e.target.value.trim() });
   $('geminiModel').oninput = (e) => chrome.storage.local.set({ geminiModel: e.target.value.trim() });
-  $('useGeminiOnUpload').onchange = (e) => chrome.storage.local.set({ useGeminiOnUpload: e.target.checked });
-  $('reparse').onclick = () => reparseSaved('offline');
-  $('reparseAI').onclick = () => reparseSaved('ai');
-  $('parsePaste').onclick = () => { const t = $('pasteText').value; if (t.trim().length < 40) return setStatus('Paste your full resume text first.', 'err'); applyParsed(ResumeParser.parseResume(t)); };
+  $('reparseGemini').onclick = reparseSavedWithGemini;
   $('openTab').onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL('popup.html?tab=1') });
   $('resumeClear').onclick = async () => { await chrome.storage.local.remove('resume'); $('resumeName').textContent = 'No resume saved.'; };
 

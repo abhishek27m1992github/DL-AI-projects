@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Gemini model baseline</title>
+<style>
+  body{max-width:760px;margin:32px auto;padding:0 16px;font:14px/1.5 system-ui,sans-serif;color:#1d2433}
+  button{padding:8px 12px}
+  #status{min-height:1.5em}
+  table{border-collapse:collapse;margin-top:16px}
+  th,td{border:1px solid #bbb;padding:6px 8px;text-align:left}
+  .error{color:#a43a3a}
+</style>
+<h1>Gemini model baseline</h1>
+<p>Runs the same synthetic resume on both models, with up to three attempts per model (up to six API requests). Your saved extension API key is used; resume data is not accessed.</p>
+<button id="run" type="button">Run two-model baseline</button>
+<button id="download" type="button" disabled>Download Markdown report</button>
+<p id="status" role="status">Checking for a saved Gemini API key…</p>
+<div id="results"></div>
+<script src="../ai.js"></script>
+<script src="baseline.js"></script>
+<script src="run_baseline.js"></script>
+</html>

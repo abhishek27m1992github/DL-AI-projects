@@ -8,7 +8,7 @@
     "https://*.myworkdayjobs.com/*",
     "https://*.myworkdaysite.com/*",
     "https://*.workday.com/*",
-    "http://127.0.0.1:8000/*"
+    "https://generativelanguage.googleapis.com/*"
   ],
   "action": { "default_popup": "popup.html", "default_title": "Workday Autofill" },
   "content_scripts": [
